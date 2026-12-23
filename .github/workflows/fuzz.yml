@@ -1,0 +1,68 @@
+name: Fuzz
+
+# A weekly fuzz run that builds on the last one: the corpus of interesting
+# inputs Go saves in GOCACHE/fuzz is cached between runs, so each week's
+# minutes add to the time before. Run it by hand for a longer session after
+# changing the decoder.
+
+on:
+  schedule:
+    - cron: '17 3 * * 1' # Mondays 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes per fuzz target
+        default: '60'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzDecompress, FuzzRoundTrip]
+    env:
+      MINUTES: ${{ inputs.minutes || '5' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Locate the fuzz cache
+        id: dir
+        run: echo "path=$(go env GOCACHE)/fuzz" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the corpus from earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.dir.outputs.path }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }} for ${{ env.MINUTES }} min
+        run: go test -run '^$' -fuzz "^${{ matrix.target }}\$" -fuzztime "${MINUTES}m" .
+
+      # Saved even when a crasher is found, so the next run keeps the corpus.
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.dir.outputs.path }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+
+      # go test writes the failing input to testdata/fuzz/<target>/; commit it
+      # there with the fix so it stays a regression test.
+      - name: Upload the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crasher-${{ matrix.target }}
+          path: testdata/fuzz/${{ matrix.target }}/
+          if-no-files-found: ignore
